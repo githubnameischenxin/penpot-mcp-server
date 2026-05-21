@@ -5,7 +5,7 @@
 
 export interface PenpotConfig {
   apiUrl: string;
-  accessToken: string;
+  accessToken?: string;
 }
 
 // Base API Response

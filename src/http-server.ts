@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 
 /**
- * Penpot MCP Server - HTTP/SSE Mode
- * Runs the MCP server over HTTP with Server-Sent Events for external access
+ * Penpot MCP Server - Streamable HTTP mode
+ * Runs the MCP server over HTTP for external access with optional legacy SSE compatibility
  */
 
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   ListToolsRequestSchema,
@@ -34,6 +35,14 @@ import { createProfileTools } from './tools/profile-tools.js';
 import { createSnapshotTools } from './tools/snapshot-tools.js';
 import { createLibraryTools } from './tools/library-tools.js';
 import { createAlignmentTools } from './tools/alignment-tools.js';
+import {
+  deleteSessionAccessToken,
+  extractBearerToken,
+  getSessionAccessToken,
+  getSessionId,
+  runWithRequestAccessToken,
+  storeSessionAccessToken,
+} from './request-context.js';
 
 // Get configuration from environment variables
 const PENPOT_API_URL = process.env.PENPOT_API_URL || 'https://design.penpot.app';
@@ -42,8 +51,15 @@ const HTTP_PORT = parseInt(process.env.HTTP_PORT || '3000', 10);
 const HTTP_HOST = process.env.HTTP_HOST || '0.0.0.0';
 
 if (!PENPOT_ACCESS_TOKEN) {
-  console.error('Error: PENPOT_ACCESS_TOKEN environment variable is required');
-  process.exit(1);
+  console.error(
+    '[HTTP] PENPOT_ACCESS_TOKEN is not set. HTTP clients must send Authorization: Bearer <penpot-access-token> with MCP requests.'
+  );
+}
+
+if (PENPOT_ACCESS_TOKEN) {
+  console.error('[HTTP] Using PENPOT_ACCESS_TOKEN as fallback when request Authorization is absent');
+} else {
+  console.error('[HTTP] Request Authorization header is required for tool calls');
 }
 
 // Initialize Penpot client
@@ -54,6 +70,7 @@ const penpotClient = new PenpotClient({
 
 // Store active session count for monitoring
 let activeSessionCount = 0;
+const legacySseTransports = new Map<string, SSEServerTransport>();
 
 /**
  * Create a new MCP server instance with all tools
@@ -142,6 +159,7 @@ const transport = new StreamableHTTPServerTransport({
   },
   onsessionclosed: async (sessionId: string) => {
     activeSessionCount--;
+    deleteSessionAccessToken(sessionId);
     console.log(`[HTTP] Session closed: ${sessionId} (total: ${activeSessionCount})`);
   },
   allowedOrigins: process.env.ALLOWED_ORIGINS?.split(',').filter(Boolean),
@@ -177,10 +195,13 @@ async function parseRequestBody(req: IncomingMessage): Promise<unknown> {
  * Main HTTP server handler
  */
 async function handleRequest(req: IncomingMessage, res: ServerResponse) {
+  const requestUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  const pathname = requestUrl.pathname;
+
   // Enable CORS
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, mcp-session-id');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, mcp-session-id');
   res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id');
 
   // Handle OPTIONS preflight
@@ -191,15 +212,92 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
   }
 
   // Handle health check
-  if (req.url === '/health' && req.method === 'GET') {
+  if (pathname === '/health' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', sessions: activeSessionCount }));
     return;
   }
 
-  // Handle MCP requests on /mcp endpoint
-  if (req.url?.startsWith('/mcp')) {
+  // Handle deprecated HTTP+SSE compatibility endpoint
+  if (pathname === '/sse' && req.method === 'GET') {
     try {
+      const transport = new SSEServerTransport('/messages', res);
+      const authorizationToken = extractBearerToken(req.headers.authorization);
+
+      if (authorizationToken) {
+        storeSessionAccessToken(transport.sessionId, authorizationToken);
+      }
+
+      const cleanup = () => {
+        legacySseTransports.delete(transport.sessionId);
+        deleteSessionAccessToken(transport.sessionId);
+      };
+
+      legacySseTransports.set(transport.sessionId, transport);
+      transport.onclose = cleanup;
+      res.on('close', cleanup);
+
+      const legacyServer = createMcpServer();
+      await legacyServer.connect(transport);
+
+      console.log(`[HTTP] Legacy SSE session initialized: ${transport.sessionId}`);
+    } catch (error) {
+      console.error('[HTTP] Legacy SSE connection error:', error);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: error instanceof Error ? error.message : 'Internal server error',
+          })
+        );
+      }
+    }
+    return;
+  }
+
+  if (pathname === '/messages' && req.method === 'POST') {
+    const sessionId = requestUrl.searchParams.get('sessionId') || undefined;
+    const transport = sessionId ? legacySseTransports.get(sessionId) : undefined;
+
+    if (!sessionId || !transport) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid or missing legacy SSE sessionId' }));
+      return;
+    }
+
+    try {
+      const authorizationToken = extractBearerToken(req.headers.authorization);
+      const accessToken = authorizationToken || getSessionAccessToken(sessionId);
+      const parsedBody = await parseRequestBody(req);
+
+      await runWithRequestAccessToken(accessToken, async () => {
+        await transport.handlePostMessage(req, res, parsedBody);
+      });
+
+      if (authorizationToken) {
+        storeSessionAccessToken(sessionId, authorizationToken);
+      }
+    } catch (error) {
+      console.error('[HTTP] Legacy SSE message error:', error);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: error instanceof Error ? error.message : 'Internal server error',
+          })
+        );
+      }
+    }
+    return;
+  }
+
+  // Handle MCP requests on /mcp endpoint
+  if (pathname === '/mcp') {
+    try {
+      const authorizationToken = extractBearerToken(req.headers.authorization);
+      const sessionId = getSessionId(req.headers['mcp-session-id']);
+      const accessToken = authorizationToken || getSessionAccessToken(sessionId);
+
       // Parse body for POST requests
       let parsedBody: unknown;
       if (req.method === 'POST') {
@@ -207,7 +305,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       }
 
       // Handle the request using the shared transport
-      await transport.handleRequest(req, res, parsedBody);
+      await runWithRequestAccessToken(accessToken, async () => {
+        await transport.handleRequest(req, res, parsedBody);
+      });
+
+      const responseSessionId = res.getHeader('mcp-session-id');
+      const resolvedSessionId =
+        sessionId || (typeof responseSessionId === 'string' ? responseSessionId : undefined);
+
+      if (authorizationToken && resolvedSessionId) {
+        storeSessionAccessToken(resolvedSessionId, authorizationToken);
+      }
     } catch (error) {
       console.error('[HTTP] Request error:', error);
       if (!res.headersSent) {
@@ -240,11 +348,13 @@ async function main() {
   httpServer.listen(HTTP_PORT, HTTP_HOST, () => {
     console.log(`Penpot MCP Server running on http://${HTTP_HOST}:${HTTP_PORT}`);
     console.log(`MCP endpoint: http://${HTTP_HOST}:${HTTP_PORT}/mcp`);
+    console.log(`Legacy SSE endpoint: http://${HTTP_HOST}:${HTTP_PORT}/sse`);
     console.log(`Health check: http://${HTTP_HOST}:${HTTP_PORT}/health`);
     console.log('');
     console.log('Configuration:');
     console.log(`  - Penpot API URL: ${PENPOT_API_URL}`);
-    console.log(`  - Transport: HTTP/SSE`);
+    console.log(`  - Transport: Streamable HTTP`);
+    console.log(`  - Legacy SSE compatibility: enabled`);
     console.log(`  - Active sessions: 0`);
   });
 

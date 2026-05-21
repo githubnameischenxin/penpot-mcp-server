@@ -43,11 +43,6 @@ const PENPOT_API_URL = process.env.PENPOT_API_URL || 'https://design.penpot.app'
 const PENPOT_ACCESS_TOKEN = process.env.PENPOT_ACCESS_TOKEN;
 const TRANSPORT_MODE = process.env.TRANSPORT || 'stdio';
 
-if (!PENPOT_ACCESS_TOKEN) {
-  console.error('Error: PENPOT_ACCESS_TOKEN environment variable is required');
-  process.exit(1);
-}
-
 // Check if we should run in HTTP mode
 if (TRANSPORT_MODE === 'http') {
   // Import and run HTTP server
@@ -56,6 +51,11 @@ if (TRANSPORT_MODE === 'http') {
     process.exit(1);
   });
 } else {
+  if (!PENPOT_ACCESS_TOKEN) {
+    console.error('Error: PENPOT_ACCESS_TOKEN environment variable is required in stdio mode');
+    process.exit(1);
+  }
+
   // Run stdio mode (default)
   // Initialize Penpot client
   const penpotClient = new PenpotClient({

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
 /**
- * Example HTTP/SSE MCP Client
+ * Example legacy HTTP+SSE MCP Client
  *
  * This example demonstrates how to connect to the Penpot MCP Server
- * running in HTTP/SSE mode and list available tools.
+ * using the deprecated SSE compatibility endpoints and list available tools.
  *
  * Usage:
  *   node examples/http-client-example.js
@@ -13,7 +13,9 @@
 import { EventSource } from 'eventsource';
 import fetch from 'node-fetch';
 
-const MCP_SERVER_URL = process.env.MCP_SERVER_URL || 'http://localhost:3000/mcp';
+const SSE_SERVER_URL = process.env.SSE_SERVER_URL || 'http://localhost:3000/sse';
+const MESSAGE_SERVER_URL =
+  process.env.MESSAGE_SERVER_URL || 'http://localhost:3000/messages';
 
 let sessionId = null;
 let requestId = 0;
@@ -25,7 +27,7 @@ async function connectToServer() {
   return new Promise((resolve, reject) => {
     console.log('Connecting to MCP server...');
 
-    const eventSource = new EventSource(MCP_SERVER_URL);
+    const eventSource = new EventSource(SSE_SERVER_URL);
 
     eventSource.onopen = () => {
       console.log('SSE connection established');
@@ -79,11 +81,10 @@ async function sendRequest(method, params = {}) {
 
   console.log(`\nSending request: ${method}`);
 
-  const response = await fetch(MCP_SERVER_URL, {
+  const response = await fetch(`${MESSAGE_SERVER_URL}?sessionId=${encodeURIComponent(sessionId)}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'mcp-session-id': sessionId,
     },
     body: JSON.stringify(request),
   });

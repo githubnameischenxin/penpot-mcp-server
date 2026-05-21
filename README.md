@@ -266,7 +266,7 @@ After enabling this flag, restart your Penpot server and you'll be able to gener
 This server supports two transport modes:
 
 1. **stdio mode (default)** - For local MCP clients like Claude Desktop
-2. **HTTP/SSE mode** - For external access via HTTP with Server-Sent Events
+2. **HTTP mode (Streamable HTTP)** - For external access over HTTP
 
 ### Stdio Mode (Default)
 
@@ -295,9 +295,10 @@ Add to your Claude Desktop configuration (`~/Library/Application Support/Claude/
 node dist/index.js
 ```
 
-### HTTP/SSE Mode (External Access)
+### HTTP Mode (Streamable HTTP)
 
-For external access, you can run the server in HTTP mode with Server-Sent Events:
+For external access, you can run the server in HTTP mode using the MCP Streamable HTTP transport.
+The server also exposes deprecated `/sse` and `/messages` endpoints for legacy clients that still require HTTP+SSE.
 
 #### Quick Start with Docker
 
@@ -364,37 +365,26 @@ export ENABLE_DNS_REBINDING_PROTECTION="true"
 Once running, the server exposes:
 
 - **MCP Endpoint**: `http://localhost:3000/mcp`
-  - GET: Establish SSE stream for receiving messages
-  - POST: Send JSON-RPC messages to the server
+  - POST: Initialize sessions and send JSON-RPC messages
+  - GET: Optional SSE stream for server-initiated messages
   - DELETE: Close session and cleanup
+
+- **Legacy SSE Endpoint**: `http://localhost:3000/sse`
+  - GET: Establish deprecated SSE stream
+- **Legacy SSE Messages Endpoint**: `http://localhost:3000/messages?sessionId=<session-id>`
+  - POST: Send JSON-RPC messages for deprecated SSE clients
 
 - **Health Check**: `http://localhost:3000/health`
   - Returns server status and active session count
 
 #### Example HTTP Client Usage
 
-```javascript
-// Initialize connection (GET request)
-const eventSource = new EventSource('http://localhost:3000/mcp');
-
-eventSource.onmessage = (event) => {
-  const data = JSON.parse(event.data);
-  console.log('Received:', data);
-};
-
-// Send message (POST request)
-fetch('http://localhost:3000/mcp', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-    'mcp-session-id': sessionId, // From SSE endpoint response
-  },
-  body: JSON.stringify({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'tools/list',
-  }),
-});
+```bash
+# MCP Inspector with Streamable HTTP
+npx @modelcontextprotocol/inspector --cli http://localhost:3000/mcp \
+  --transport http \
+  --header "Authorization: Bearer <your-penpot-access-token>" \
+  --method tools/list
 ```
 
 #### Docker with HTTP Mode
@@ -407,10 +397,11 @@ docker compose up -d
 docker run -d \
   -e TRANSPORT=http \
   -e HTTP_PORT=3000 \
-  -e PENPOT_ACCESS_TOKEN=your-token \
   -p 3000:3000 \
   penpot-mcp-server:latest
 ```
+
+In HTTP mode, each client can send its own Penpot token with `Authorization: Bearer <penpot-access-token>`. `PENPOT_ACCESS_TOKEN` becomes optional and is only used as a fallback when the request header is absent.
 
 #### Security Considerations
 

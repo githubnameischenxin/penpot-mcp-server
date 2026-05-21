@@ -26,6 +26,7 @@ import type {
   UpdateFileRequest,
   BaseChange,
 } from './types.js';
+import { getRequestAccessToken } from './request-context.js';
 
 // Re-export all generated SDK functions for direct use in tools
 export * from './generated/index.js';
@@ -57,7 +58,8 @@ function convertKeysToKebabCase(obj: any): any {
 export class PenpotClient {
   private config: PenpotConfig;
   private proxyAgent: HttpsProxyAgent<string> | undefined;
-  public client: ReturnType<typeof createClient>; // Made public for direct access in tools
+  private customFetch: typeof fetch | undefined;
+  private bodySerializer: (body: any) => string;
 
   constructor(config: PenpotConfig) {
     this.config = config;
@@ -83,7 +85,7 @@ export class PenpotClient {
     }
 
     // Create custom fetch function with proxy support
-    const customFetch: typeof fetch | undefined = this.proxyAgent
+    this.customFetch = this.proxyAgent
       ? // eslint-disable-next-line no-undef
         ((async (input: string | Request | URL, init?: RequestInit) => {
           // Log proxy usage for debugging
@@ -145,26 +147,44 @@ export class PenpotClient {
       : undefined;
 
     // Custom body serializer that converts camelCase to kebab-case
-    const kebabCaseBodySerializer = (body: any): string => {
+    this.bodySerializer = (body: any): string => {
       const convertedBody = convertKeysToKebabCase(body);
       return JSON.stringify(convertedBody, (_key, value) =>
         typeof value === 'bigint' ? value.toString() : value
       );
     };
+  }
 
-    // Create the generated client with our configuration
-    this.client = createClient(
+  private resolveAccessToken(): string {
+    const accessToken = getRequestAccessToken() || this.config.accessToken;
+
+    if (!accessToken) {
+      throw new Error(
+        'Penpot access token is required. In HTTP mode, send Authorization: Bearer <penpot-access-token>. In stdio mode, set PENPOT_ACCESS_TOKEN.'
+      );
+    }
+
+    return accessToken;
+  }
+
+  private createConfiguredClient(accessToken: string): ReturnType<typeof createClient> {
+    return createClient(
       createConfig({
         baseUrl: `${this.config.apiUrl}/api/rpc`,
         headers: {
-          Authorization: `Token ${this.config.accessToken}`,
+          Authorization: `Token ${accessToken}`,
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        fetch: customFetch,
-        bodySerializer: kebabCaseBodySerializer,
+        fetch: this.customFetch,
+        bodySerializer: this.bodySerializer,
       })
     );
+  }
+
+  public get client(): ReturnType<typeof createClient> {
+    const accessToken = this.resolveAccessToken();
+    return this.createConfiguredClient(accessToken);
   }
 
   // ============================================================================
